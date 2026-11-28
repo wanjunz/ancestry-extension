@@ -83,10 +83,11 @@ chrome.runtime.onMessage.addListener(
         read.catch(() => {});
 
       read
-        .then(pageNumber => {
+        .then(({ pageNumber, totalPages }) => {
           sendResponse({
             ok: true,
-            pageNumber
+            pageNumber,
+            totalPages
           });
         })
         .catch(error => {
@@ -197,9 +198,15 @@ async function readPageNumber(tabId) {
         { name: "Page number" }
       );
 
-    return await pageNumberInput.inputValue({
-      timeout: 10000
-    });
+    const pageNumber =
+      await pageNumberInput.inputValue({
+        timeout: 10000
+      });
+
+    return {
+      pageNumber,
+      totalPages: await readTotalPages(page)
+    };
 
   } finally {
 
@@ -218,6 +225,45 @@ async function readPageNumber(tabId) {
 
     await crxApp.close();
   }
+}
+
+/*
+ * The file's total image count, from the "298 of 578" box next to
+ * Ancestry's page-number input (the 578 is span.imageCountText).
+ * Returns null instead of throwing if it can't be read, so a change
+ * to Ancestry's markup only removes the cap rather than breaking
+ * the extension.
+ */
+async function readTotalPages(page) {
+
+  try {
+
+    const text =
+      await page
+        .locator(".imageCountText")
+        .first()
+        .textContent({
+          timeout: 5000
+        });
+
+    // Strip separators such as the comma in "1,204".
+    const total =
+      Number(
+        String(text).replace(/[^\d]/g, "")
+      );
+
+    if (Number.isInteger(total) && total > 0) {
+      return total;
+    }
+
+  } catch (error) {
+    console.warn(
+      "Could not read the file's total image count:",
+      error
+    );
+  }
+
+  return null;
 }
 
 async function runDownloadJob({
@@ -327,6 +373,24 @@ async function runDownloadJob({
       throw new Error(
         `Ending image ${endPage} is before ` +
         `starting image ${startPage}.`
+      );
+    }
+
+    /*
+     * The popup already caps the last image # at the file's total,
+     * but it can be out of date (e.g. the user switched to another
+     * file without reopening it), so check again here.
+     */
+    const totalPages =
+      await readTotalPages(page);
+
+    if (
+      totalPages !== null &&
+      endPage > totalPages
+    ) {
+      throw new Error(
+        `Last image ${endPage} is past the end of ` +
+        `this file (${totalPages} images).`
       );
     }
 

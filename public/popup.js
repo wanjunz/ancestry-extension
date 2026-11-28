@@ -9,6 +9,8 @@ const stop = document.getElementById("stop");
 
 let activeTabId = null;
 let startPage = null;
+// The open file's last image #, or null if it couldn't be read.
+let totalPages = null;
 let pageReady = false;
 let jobActive = false;
 
@@ -69,8 +71,23 @@ async function readCurrentPage() {
       throw new Error("The current page number was not valid.");
     }
 
-    currentEl.textContent = startPage;
+    totalPages = Number.isInteger(response.totalPages)
+      ? response.totalPages
+      : null;
+
     endPageEl.min = startPage;
+
+    if (totalPages !== null) {
+      currentEl.textContent = `${startPage} of ${totalPages}`;
+      endPageEl.max = totalPages;
+      endPageEl.placeholder = totalPages;
+    } else {
+      // Can't tell where the file ends: fall back to no upper cap.
+      console.warn("Could not read the file's total image count; last image # is not capped.");
+      currentEl.textContent = startPage;
+      endPageEl.removeAttribute("max");
+    }
+
     pageReady = true;
     applyButtonState();
     updateReadinessMessage();
@@ -164,7 +181,14 @@ function isEndPageValid() {
 
   const value = Number(raw);
 
-  return Number.isInteger(value) && value >= startPage;
+  return Number.isInteger(value) &&
+    value >= startPage &&
+    !isPastLastImage(value);
+}
+
+// True when the value is beyond the open file's last image.
+function isPastLastImage(value) {
+  return totalPages !== null && value > totalPages;
 }
 
 function isReady() {
@@ -198,6 +222,9 @@ function updateReadinessMessage() {
   if (!pageReady) {
     statusEl.textContent =
       "Please open a file on Ancestry.com that you want to download.";
+  } else if (isPastLastImage(Number(endPageEl.value.trim()))) {
+    statusEl.textContent =
+      `Last image # can't be more than ${totalPages} (the last image in this file).`;
   } else if (!isEndPageValid()) {
     statusEl.textContent = "Please enter a valid last image #.";
   } else {

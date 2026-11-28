@@ -232962,10 +232962,11 @@ chrome.runtime.onMessage.addListener(
       );
       readPageQueue = read2.catch(() => {
       });
-      read2.then((pageNumber) => {
+      read2.then(({ pageNumber, totalPages }) => {
         sendResponse({
           ok: true,
-          pageNumber
+          pageNumber,
+          totalPages
         });
       }).catch((error2) => {
         sendResponse({
@@ -233037,9 +233038,13 @@ async function readPageNumber(tabId) {
       "textbox",
       { name: "Page number" }
     );
-    return await pageNumberInput.inputValue({
+    const pageNumber = await pageNumberInput.inputValue({
       timeout: 1e4
     });
+    return {
+      pageNumber,
+      totalPages: await readTotalPages(page)
+    };
   } finally {
     if (page) {
       try {
@@ -233049,6 +233054,25 @@ async function readPageNumber(tabId) {
     }
     await crxApp.close();
   }
+}
+async function readTotalPages(page) {
+  try {
+    const text2 = await page.locator(".imageCountText").first().textContent({
+      timeout: 5e3
+    });
+    const total = Number(
+      String(text2).replace(/[^\d]/g, "")
+    );
+    if (Number.isInteger(total) && total > 0) {
+      return total;
+    }
+  } catch (error2) {
+    console.warn(
+      "Could not read the file's total image count:",
+      error2
+    );
+  }
+  return null;
 }
 async function runDownloadJob({
   tabId,
@@ -233114,6 +233138,12 @@ async function runDownloadJob({
     if (endPage < startPage) {
       throw new Error(
         `Ending image ${endPage} is before starting image ${startPage}.`
+      );
+    }
+    const totalPages = await readTotalPages(page);
+    if (totalPages !== null && endPage > totalPages) {
+      throw new Error(
+        `Last image ${endPage} is past the end of this file (${totalPages} images).`
       );
     }
     let stoppedEarly = false;
