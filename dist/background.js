@@ -232941,14 +232941,28 @@ function tracing() {
 const test = _baseTest.extend(playwrightFixtures);
 browserExports$2.debug;
 let jobRunning = false;
-let stopRequested = false;
+let jobAbort = null;
+let readPageQueue = Promise.resolve();
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
     if ((message == null ? void 0 : message.target) !== "background") {
       return;
     }
     if (message.type === "READ_PAGE") {
-      readPageNumber(message.tabId).then((pageNumber) => {
+      if (jobRunning) {
+        sendResponse({
+          ok: false,
+          busy: true,
+          error: "A download job is running."
+        });
+        return;
+      }
+      const read2 = readPageQueue.then(
+        () => readPageNumber(message.tabId)
+      );
+      readPageQueue = read2.catch(() => {
+      });
+      read2.then((pageNumber) => {
         sendResponse({
           ok: true,
           pageNumber
@@ -232970,7 +232984,7 @@ chrome.runtime.onMessage.addListener(
         return;
       }
       jobRunning = true;
-      stopRequested = false;
+      jobAbort = new AbortController();
       sendResponse({
         ok: true
       });
@@ -232978,7 +232992,8 @@ chrome.runtime.onMessage.addListener(
         tabId: message.tabId,
         endPage: Number(message.endPage),
         caseName: message.caseName,
-        mode: message.mode
+        mode: message.mode,
+        signal: jobAbort.signal
       }).catch(async (error2) => {
         console.error(
           "Ancestry download failed:",
@@ -232993,6 +233008,7 @@ chrome.runtime.onMessage.addListener(
         });
       }).finally(() => {
         jobRunning = false;
+        jobAbort = null;
       });
       return;
     }
@@ -233004,7 +233020,7 @@ chrome.runtime.onMessage.addListener(
         });
         return;
       }
-      stopRequested = true;
+      jobAbort == null ? void 0 : jobAbort.abort();
       sendResponse({
         ok: true
       });
@@ -233038,7 +233054,8 @@ async function runDownloadJob({
   tabId,
   endPage,
   caseName,
-  mode
+  mode,
+  signal
 }) {
   const buildsPdf = mode !== "separate";
   const safeCaseName = sanitizeFilename(caseName);
@@ -233065,6 +233082,7 @@ async function runDownloadJob({
   let page;
   try {
     page = await crxApp.attach(tabId);
+    const siteHost = new URL(page.url()).hostname.replace(/^www\./, "");
     const saveButton = page.getByRole(
       "button",
       { name: "Save" }
@@ -233101,119 +233119,156 @@ async function runDownloadJob({
     let stoppedEarly = false;
     let embeddedCount = 0;
     let lastImageNumber = null;
-    for (let imageNumber = startPage; imageNumber <= endPage; imageNumber++) {
-      if (stopRequested) {
-        stoppedEarly = true;
-        break;
-      }
-      const currentValue = Number(
-        await pageNumberInput.inputValue()
-      );
-      if (currentValue !== imageNumber) {
-        throw new Error(
-          `Expected image ${imageNumber}, but Ancestry shows ${currentValue}.`
+    try {
+      for (let imageNumber = startPage; imageNumber <= endPage; imageNumber++) {
+        if (signal.aborted) {
+          stoppedEarly = true;
+          break;
+        }
+        const currentValue = Number(
+          await pageNumberInput.inputValue()
         );
-      }
-      await setStatus({
-        state: "running",
-        start: startPage,
-        end: endPage,
-        current: imageNumber,
-        caseName: safeCaseName
-      });
-      await chrome.action.setBadgeText({
-        text: String(imageNumber)
-      });
-      console.log(
-        `Downloading image ${imageNumber}...`
-      );
-      const chromeDownloadPromise = waitForNextChromeDownload(3e4);
-      await saveButton.click();
-      await expect(
-        downloadButton
-      ).toBeVisible({
-        timeout: 5e3
-      });
-      await downloadButton.click();
-      const chromeDownload = await chromeDownloadPromise;
-      if (!chromeDownload) {
-        throw new Error(
-          `Chrome did not detect a download for image ${imageNumber}.`
-        );
-      }
-      console.log(
-        `Chrome started download ${chromeDownload.id}`,
-        chromeDownload.url
-      );
-      await waitForChromeDownloadComplete(
-        chromeDownload.id,
-        12e4
-      );
-      const finishedDownloads = await chrome.downloads.search({
-        id: chromeDownload.id
-      });
-      const finishedDownload = finishedDownloads[0];
-      if (!finishedDownload) {
-        throw new Error(
-          `Could not find completed download for image ${imageNumber}.`
-        );
-      }
-      console.log(
-        "Completed download:",
-        finishedDownload
-      );
-      const imageUrl = finishedDownload.finalUrl || finishedDownload.url;
-      if (!imageUrl) {
-        throw new Error(
-          `No image URL was available for image ${imageNumber}.`
-        );
-      }
-      if (buildsPdf) {
-        const addResponse = await sendToOffscreen({
-          type: "ADD_IMAGE",
-          pageNumber: imageNumber,
-          filename: finishedDownload.filename,
-          url: imageUrl
-        });
-        if (!(addResponse == null ? void 0 : addResponse.ok)) {
+        if (currentValue !== imageNumber) {
           throw new Error(
-            (addResponse == null ? void 0 : addResponse.error) || `Could not add image ${imageNumber} to the PDF.`
+            `Expected image ${imageNumber}, but Ancestry shows ${currentValue}.`
           );
         }
-        embeddedCount++;
+        await setStatus({
+          state: "running",
+          start: startPage,
+          end: endPage,
+          current: imageNumber,
+          caseName: safeCaseName
+        });
+        await chrome.action.setBadgeText({
+          text: String(imageNumber)
+        });
         console.log(
-          `Added image ${imageNumber} to PDF.`
+          `Downloading image ${imageNumber}...`
+        );
+        const chromeDownloadPromise = waitForNextChromeDownload(3e4, {
+          siteHost,
+          signal
+        });
+        chromeDownloadPromise.catch(() => {
+        });
+        await saveButton.click();
+        await expect(
+          downloadButton
+        ).toBeVisible({
+          timeout: 5e3
+        });
+        await downloadButton.click();
+        const chromeDownload = await chromeDownloadPromise;
+        if (!chromeDownload) {
+          throw new Error(
+            `Chrome did not detect a download for image ${imageNumber}.`
+          );
+        }
+        console.log(
+          `Chrome started download ${chromeDownload.id}`,
+          chromeDownload.url
+        );
+        await waitForChromeDownloadComplete(
+          chromeDownload.id,
+          12e4,
+          signal
+        );
+        const finishedDownloads = await chrome.downloads.search({
+          id: chromeDownload.id
+        });
+        const finishedDownload = finishedDownloads[0];
+        if (!finishedDownload) {
+          throw new Error(
+            `Could not find completed download for image ${imageNumber}.`
+          );
+        }
+        console.log(
+          "Completed download:",
+          finishedDownload
+        );
+        const imageUrl = finishedDownload.finalUrl || finishedDownload.url;
+        if (!imageUrl) {
+          throw new Error(
+            `No image URL was available for image ${imageNumber}.`
+          );
+        }
+        if (buildsPdf) {
+          const addResponse = await sendToOffscreen({
+            type: "ADD_IMAGE",
+            pageNumber: imageNumber,
+            filename: finishedDownload.filename,
+            url: imageUrl
+          });
+          if (!(addResponse == null ? void 0 : addResponse.ok)) {
+            throw new Error(
+              (addResponse == null ? void 0 : addResponse.error) || `Could not add image ${imageNumber} to the PDF.`
+            );
+          }
+          embeddedCount++;
+          console.log(
+            `Added image ${imageNumber} to PDF.`
+          );
+        }
+        if (mode === "combine") {
+          try {
+            await chrome.downloads.removeFile(
+              chromeDownload.id
+            );
+          } catch (error2) {
+            console.warn(
+              `Could not remove intermediate JPG for image ${imageNumber}:`,
+              error2
+            );
+          }
+        }
+        console.log(
+          `Finished image ${imageNumber}.`
+        );
+        lastImageNumber = imageNumber;
+        if (imageNumber === endPage) {
+          break;
+        }
+        const expectedNext = String(imageNumber + 1);
+        await nextButton.click();
+        await expect(
+          pageNumberInput
+        ).toHaveValue(
+          expectedNext,
+          {
+            timeout: 2e4
+          }
         );
       }
-      if (mode === "combine") {
-        try {
-          await chrome.downloads.removeFile(
-            chromeDownload.id
-          );
-        } catch (error2) {
-          console.warn(
-            `Could not remove intermediate JPG for image ${imageNumber}:`,
-            error2
-          );
+    } catch (error2) {
+      if (isStopError(error2)) {
+        stoppedEarly = true;
+      } else {
+        if (buildsPdf && embeddedCount > 0) {
+          await setStatus({
+            state: "running",
+            start: startPage,
+            end: endPage,
+            current: lastImageNumber,
+            message: "Saving partial PDF..."
+          });
+          try {
+            const partialName = await savePdf({
+              safeCaseName,
+              startPage,
+              lastPageInPdf: lastImageNumber,
+              suffix: "_partial"
+            });
+            error2.message = error2.message.replace(/\.?$/, ".") + ` Images ${startPage}-${lastImageNumber} were saved as ${partialName}.`;
+          } catch (pdfError) {
+            console.warn(
+              "Could not save the partial PDF:",
+              pdfError
+            );
+          }
         }
+        throw error2;
       }
-      console.log(
-        `Finished image ${imageNumber}.`
-      );
-      lastImageNumber = imageNumber;
-      if (imageNumber === endPage) {
-        break;
-      }
-      const expectedNext = String(imageNumber + 1);
-      await nextButton.click();
-      await expect(
-        pageNumberInput
-      ).toHaveValue(
-        expectedNext,
-        {
-          timeout: 2e4
-        }
-      );
     }
     let pdfName;
     if (buildsPdf && embeddedCount > 0) {
@@ -233225,31 +233280,10 @@ async function runDownloadJob({
         current: lastPageInPdf,
         message: "Building PDF..."
       });
-      await chrome.action.setBadgeText({
-        text: "PDF"
-      });
-      const finalResponse = await sendToOffscreen({
-        type: "FINALIZE"
-      });
-      if (!(finalResponse == null ? void 0 : finalResponse.ok)) {
-        throw new Error(
-          (finalResponse == null ? void 0 : finalResponse.error) || "Could not create the PDF."
-        );
-      }
-      pdfName = `${safeCaseName}_${startPage}-${lastPageInPdf}.pdf`;
-      const pdfDownloadId = await chrome.downloads.download({
-        url: finalResponse.blobUrl,
-        filename: pdfName,
-        saveAs: false,
-        conflictAction: "overwrite"
-      });
-      await waitForChromeDownloadComplete(
-        pdfDownloadId,
-        18e4
-      );
-      await sendToOffscreen({
-        type: "REVOKE_URL",
-        url: finalResponse.blobUrl
+      pdfName = await savePdf({
+        safeCaseName,
+        startPage,
+        lastPageInPdf
       });
     }
     await setStatus({
@@ -233287,6 +233321,43 @@ async function runDownloadJob({
     }
   }
 }
+async function savePdf({
+  safeCaseName,
+  startPage,
+  lastPageInPdf,
+  suffix = ""
+}) {
+  await chrome.action.setBadgeText({
+    text: "PDF"
+  });
+  const finalResponse = await sendToOffscreen({
+    type: "FINALIZE"
+  });
+  if (!(finalResponse == null ? void 0 : finalResponse.ok)) {
+    throw new Error(
+      (finalResponse == null ? void 0 : finalResponse.error) || "Could not create the PDF."
+    );
+  }
+  const pdfName = `${safeCaseName}_${startPage}-${lastPageInPdf}${suffix}.pdf`;
+  try {
+    const pdfDownloadId = await chrome.downloads.download({
+      url: finalResponse.blobUrl,
+      filename: pdfName,
+      saveAs: false,
+      conflictAction: "overwrite"
+    });
+    await waitForChromeDownloadComplete(
+      pdfDownloadId,
+      18e4
+    );
+  } finally {
+    await sendToOffscreen({
+      type: "REVOKE_URL",
+      url: finalResponse.blobUrl
+    });
+  }
+  return pdfName;
+}
 async function ensureOffscreenDocument() {
   const offscreenUrl = chrome.runtime.getURL(
     "offscreen.html"
@@ -233316,77 +233387,142 @@ async function sendToOffscreen(message) {
     ...message
   });
 }
-function waitForNextChromeDownload(timeoutMs) {
-  return new Promise((resolve) => {
+function waitForNextChromeDownload(timeoutMs, { siteHost, signal } = {}) {
+  return new Promise((resolve, reject) => {
     let finished = false;
-    const listener = (item2) => {
+    const finish = (value2, error2) => {
       if (finished) {
         return;
       }
       finished = true;
       clearTimeout(timer2);
       chrome.downloads.onCreated.removeListener(listener);
-      resolve(item2);
+      signal == null ? void 0 : signal.removeEventListener(
+        "abort",
+        onAbort
+      );
+      if (error2) {
+        reject(error2);
+      } else {
+        resolve(value2);
+      }
     };
-    chrome.downloads.onCreated.addListener(listener);
-    const timer2 = setTimeout(() => {
-      if (finished) {
+    const listener = (item2) => {
+      if (siteHost && !isFromSite(item2, siteHost)) {
+        console.log(
+          "Ignoring unrelated download:",
+          item2.id,
+          item2.url
+        );
         return;
       }
-      finished = true;
-      chrome.downloads.onCreated.removeListener(listener);
-      resolve(null);
-    }, timeoutMs);
+      finish(item2);
+    };
+    const onAbort = () => finish(null, stopError());
+    chrome.downloads.onCreated.addListener(listener);
+    const timer2 = setTimeout(() => finish(null), timeoutMs);
+    if (signal == null ? void 0 : signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal == null ? void 0 : signal.addEventListener(
+      "abort",
+      onAbort
+    );
   });
 }
-async function waitForChromeDownloadComplete(downloadId, timeoutMs) {
-  var _a2, _b2;
-  const existing = await chrome.downloads.search({
-    id: downloadId
+function isFromSite(item2, siteHost) {
+  return [
+    item2.finalUrl,
+    item2.url,
+    item2.referrer
+  ].some((value2) => {
+    try {
+      const host = new URL(value2).hostname;
+      return host === siteHost || host.endsWith(`.${siteHost}`);
+    } catch {
+      return false;
+    }
   });
-  if (((_a2 = existing[0]) == null ? void 0 : _a2.state) === "complete") {
-    return;
-  }
-  if (((_b2 = existing[0]) == null ? void 0 : _b2.state) === "interrupted") {
-    throw new Error(
-      `Chrome download ${downloadId} was interrupted.`
-    );
-  }
-  return await new Promise(
-    (resolve, reject) => {
-      const listener = (delta) => {
-        var _a3, _b3;
-        if (delta.id !== downloadId) {
-          return;
-        }
-        if (((_a3 = delta.state) == null ? void 0 : _a3.current) === "complete") {
-          cleanup();
-          resolve();
-        }
-        if (((_b3 = delta.state) == null ? void 0 : _b3.current) === "interrupted") {
-          cleanup();
-          reject(
-            new Error(
-              `Chrome download ${downloadId} was interrupted.`
-            )
-          );
-        }
-      };
-      const timer2 = setTimeout(() => {
-        cleanup();
-        reject(
+}
+function waitForChromeDownloadComplete(downloadId, timeoutMs, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (error2) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer2);
+      clearInterval(poller);
+      chrome.downloads.onChanged.removeListener(listener);
+      signal == null ? void 0 : signal.removeEventListener(
+        "abort",
+        onAbort
+      );
+      if (error2) {
+        reject(error2);
+      } else {
+        resolve();
+      }
+    };
+    const handleState = (state2, reason) => {
+      if (state2 === "complete") {
+        settle();
+      } else if (state2 === "interrupted") {
+        settle(
           new Error(
-            `Timed out waiting for download ${downloadId}.`
+            `Chrome download ${downloadId} was interrupted` + (reason ? ` (${reason}).` : ".")
           )
         );
-      }, timeoutMs);
-      function cleanup() {
-        clearTimeout(timer2);
-        chrome.downloads.onChanged.removeListener(listener);
       }
-      chrome.downloads.onChanged.addListener(listener);
+    };
+    const listener = (delta) => {
+      var _a2, _b2;
+      if (delta.id === downloadId) {
+        handleState(
+          (_a2 = delta.state) == null ? void 0 : _a2.current,
+          (_b2 = delta.error) == null ? void 0 : _b2.current
+        );
+      }
+    };
+    const checkNow = () => {
+      chrome.downloads.search({ id: downloadId }).then(
+        (items) => {
+          var _a2, _b2;
+          return handleState((_a2 = items[0]) == null ? void 0 : _a2.state, (_b2 = items[0]) == null ? void 0 : _b2.error);
+        }
+      ).catch(() => {
+      });
+    };
+    const onAbort = () => settle(stopError());
+    chrome.downloads.onChanged.addListener(listener);
+    const timer2 = setTimeout(() => {
+      settle(
+        new Error(
+          `Timed out waiting for download ${downloadId}.`
+        )
+      );
+    }, timeoutMs);
+    const poller = setInterval(checkNow, 1e3);
+    if (signal == null ? void 0 : signal.aborted) {
+      onAbort();
+      return;
     }
-  );
+    signal == null ? void 0 : signal.addEventListener(
+      "abort",
+      onAbort
+    );
+    checkNow();
+  });
+}
+function stopError() {
+  const error2 = new Error("Stopped by user.");
+  error2.name = "StopRequested";
+  return error2;
+}
+function isStopError(error2) {
+  return (error2 == null ? void 0 : error2.name) === "StopRequested";
 }
 function sanitizeFilename(value2) {
   const cleaned = String(value2 || "Ancestry Case").trim().replace(

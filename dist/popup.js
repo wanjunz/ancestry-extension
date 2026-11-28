@@ -36,6 +36,27 @@ async function readCurrentPage() {
       tabId: activeTabId
     });
 
+    /*
+     * A job is running and owns the page. Not an error: leave the
+     * start image as-is and let refreshStatus() show the job's
+     * progress. Once the job ends, refreshStatus() calls this again.
+     */
+    if (response?.busy) {
+      currentEl.textContent = "In use";
+      pageReady = false;
+      applyButtonState();
+
+      /*
+       * The job's status can already say "done" while the background
+       * is still releasing the page, so try again shortly unless the
+       * job is visibly still running.
+       */
+      if (!jobActive) {
+        setTimeout(readCurrentPage, 1000);
+      }
+      return;
+    }
+
     if (!response?.ok) {
       throw new Error(
         response?.error || "Could not read the Ancestry page. Try refreshing the tab."
@@ -71,11 +92,21 @@ async function refreshStatus() {
     return;
   }
 
+  const wasActive = jobActive;
+
   jobActive =
     ancestryJob.state === "running" ||
     ancestryJob.state === "starting";
 
   applyButtonState();
+
+  /*
+   * The job just ended while the popup was open: re-read the page so
+   * the start image and buttons come back without reopening it.
+   */
+  if (wasActive && !jobActive) {
+    readCurrentPage();
+  }
 
   if (ancestryJob.state === "error") {
     showError(ancestryJob.message);

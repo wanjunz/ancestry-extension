@@ -10,7 +10,7 @@ Open an Ancestry case-file image in Chrome, enter the last image number you want
 - **Download one PDF with all imgs** — combines every page into a single PDF (the intermediate JPGs are discarded).
 - **Download imgs separately AND combine into PDF** — does both.
 
-A STOP button cancels an in-progress run; for the PDF modes, whatever pages were already downloaded before stopping are still assembled into a partial PDF.
+A STOP button cancels an in-progress run; for the PDF modes, whatever pages were already downloaded before stopping are still assembled into a partial PDF. If a run fails partway (for example a page won't load), the pages collected so far are saved as `<name>_<start>-<last>_partial.pdf` and the error message names that file.
 
 ## How it works
 

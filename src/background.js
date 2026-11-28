@@ -34,11 +34,20 @@ import {
 let jobRunning = false;
 
 /*
- * Set by STOP_JOB while a job is running. The main loop in
- * runDownloadJob() checks this once per iteration (between pages,
- * not mid-download) and breaks out early if it's true.
+ * Aborted by STOP_JOB while a job is running. The main loop checks
+ * it between pages, and every wait inside a page (for the download
+ * to start or finish) also listens to it, so STOP takes effect right
+ * away instead of after a wait that could last minutes.
  */
-let stopRequested = false;
+let jobAbort = null;
+
+/*
+ * playwright-crx allows only one session at a time: a second
+ * crx.start() throws "crxApplication is already started". This
+ * chains READ_PAGE calls so two quick ones (e.g. the popup opened
+ * twice) run one after another instead of colliding.
+ */
+let readPageQueue = Promise.resolve();
 
 chrome.runtime.onMessage.addListener(
   (message, sender, sendResponse) => {
@@ -49,7 +58,31 @@ chrome.runtime.onMessage.addListener(
 
     if (message.type === "READ_PAGE") {
 
-      readPageNumber(message.tabId)
+      /*
+       * While a job runs it owns the Playwright session, so don't
+       * start another one (that used to throw and leave the popup
+       * showing an error). The popup shows the job's progress instead.
+       */
+      if (jobRunning) {
+        sendResponse({
+          ok: false,
+          busy: true,
+          error: "A download job is running."
+        });
+
+        return;
+      }
+
+      const read =
+        readPageQueue.then(() =>
+          readPageNumber(message.tabId)
+        );
+
+      // Keep the queue going even if this read fails.
+      readPageQueue =
+        read.catch(() => {});
+
+      read
         .then(pageNumber => {
           sendResponse({
             ok: true,
@@ -79,7 +112,7 @@ chrome.runtime.onMessage.addListener(
       }
 
       jobRunning = true;
-      stopRequested = false;
+      jobAbort = new AbortController();
 
       /*
        * Acknowledge immediately that the job started - the popup
@@ -96,7 +129,8 @@ chrome.runtime.onMessage.addListener(
         tabId: message.tabId,
         endPage: Number(message.endPage),
         caseName: message.caseName,
-        mode: message.mode
+        mode: message.mode,
+        signal: jobAbort.signal
       })
         .catch(async error => {
 
@@ -117,6 +151,7 @@ chrome.runtime.onMessage.addListener(
         })
         .finally(() => {
           jobRunning = false;
+          jobAbort = null;
         });
 
       return;
@@ -133,7 +168,7 @@ chrome.runtime.onMessage.addListener(
         return;
       }
 
-      stopRequested = true;
+      jobAbort?.abort();
 
       sendResponse({
         ok: true
@@ -189,7 +224,8 @@ async function runDownloadJob({
   tabId,
   endPage,
   caseName,
-  mode
+  mode,
+  signal
 }) {
 
   // See the mode summary at the top of this file: only "separate"
@@ -235,6 +271,15 @@ async function runDownloadJob({
 
     page =
       await crxApp.attach(tabId);
+
+    /*
+     * The viewer's site, e.g. "ancestry.com". Only downloads from
+     * this site are taken as page images (see
+     * waitForNextChromeDownload).
+     */
+    const siteHost =
+      new URL(page.url()).hostname
+        .replace(/^www\./, "");
 
     const saveButton =
       page.getByRole(
@@ -289,219 +334,276 @@ async function runDownloadJob({
     let embeddedCount = 0;
     let lastImageNumber = null;
 
-    for (
-      let imageNumber = startPage;
-      imageNumber <= endPage;
-      imageNumber++
-    ) {
+    /*
+     * The loop runs inside its own try so that if a page fails
+     * partway through a long job, the pages already embedded can
+     * still be saved as a partial PDF (see the catch below) before
+     * the finally block closes the offscreen document holding them.
+     */
+    try {
+      for (
+        let imageNumber = startPage;
+        imageNumber <= endPage;
+        imageNumber++
+      ) {
 
-      if (stopRequested) {
-        stoppedEarly = true;
-        break;
-      }
+        if (signal.aborted) {
+          stoppedEarly = true;
+          break;
+        }
 
-      const currentValue =
-        Number(
-          await pageNumberInput.inputValue()
-        );
+        const currentValue =
+          Number(
+            await pageNumberInput.inputValue()
+          );
 
-      if (currentValue !== imageNumber) {
-        throw new Error(
-          `Expected image ${imageNumber}, ` +
-          `but Ancestry shows ${currentValue}.`
-        );
-      }
+        if (currentValue !== imageNumber) {
+          throw new Error(
+            `Expected image ${imageNumber}, ` +
+            `but Ancestry shows ${currentValue}.`
+          );
+        }
 
-      await setStatus({
-        state: "running",
-        start: startPage,
-        end: endPage,
-        current: imageNumber,
-        caseName: safeCaseName
-      });
-
-      await chrome.action.setBadgeText({
-        text: String(imageNumber)
-      });
-
-      console.log(
-        `Downloading image ${imageNumber}...`
-      );
-        /*
-         * Start listening BEFORE clicking the download
-         * button so we cannot miss Chrome's download event.
-         */
-        const chromeDownloadPromise =
-          waitForNextChromeDownload(30000);
-
-        await saveButton.click();
-
-        await expect(
-          downloadButton
-        ).toBeVisible({
-          timeout: 5000
+        await setStatus({
+          state: "running",
+          start: startPage,
+          end: endPage,
+          current: imageNumber,
+          caseName: safeCaseName
         });
 
-        await downloadButton.click();
-
-        /*
-         * We deliberately use Chrome's native download
-         * event rather than Playwright's "download" event.
-         */
-        const chromeDownload =
-          await chromeDownloadPromise;
-
-        if (!chromeDownload) {
-          throw new Error(
-            `Chrome did not detect a download ` +
-            `for image ${imageNumber}.`
-          );
-        }
+        await chrome.action.setBadgeText({
+          text: String(imageNumber)
+        });
 
         console.log(
-          `Chrome started download ${chromeDownload.id}`,
-          chromeDownload.url
+          `Downloading image ${imageNumber}...`
         );
-
-        /*
-         * Wait until the file has completely downloaded.
-         */
-        await waitForChromeDownloadComplete(
-          chromeDownload.id,
-          120000
-        );
-
-        /*
-         * Re-query Chrome now that the download is done.
-         * This gives us the final URL after redirects.
-         *
-         * This is the only way this code has to learn the image's
-         * fetchable URL - Ancestry doesn't expose it any other way
-         * we could find (e.g. as a plain <img src>). That's why
-         * even "combine" mode, which doesn't want to keep the JPG,
-         * still has to go through a real download to discover it.
-         */
-        const finishedDownloads =
-          await chrome.downloads.search({
-            id: chromeDownload.id
-          });
-
-        const finishedDownload =
-          finishedDownloads[0];
-
-        if (!finishedDownload) {
-          throw new Error(
-            `Could not find completed download ` +
-            `for image ${imageNumber}.`
-          );
-        }
-
-        console.log(
-          "Completed download:",
-          finishedDownload
-        );
-
-        const imageUrl =
-          finishedDownload.finalUrl ||
-          finishedDownload.url;
-
-        if (!imageUrl) {
-          throw new Error(
-            `No image URL was available for ` +
-            `image ${imageNumber}.`
-          );
-        }
-
-        if (buildsPdf) {
-
           /*
-           * The image has already been downloaded normally
-           * by Ancestry. Now fetch the same image into our
-           * offscreen document so it can be added to the PDF.
+           * Start listening BEFORE clicking the download
+           * button so we cannot miss Chrome's download event.
            */
-          const addResponse =
-            await sendToOffscreen({
-              type: "ADD_IMAGE",
-              pageNumber: imageNumber,
-              filename:
-                finishedDownload.filename,
-              url: imageUrl
+          const chromeDownloadPromise =
+            waitForNextChromeDownload(30000, {
+              siteHost,
+              signal
             });
 
-          if (!addResponse?.ok) {
+          // Awaited below; this only stops a STOP that lands while
+          // the clicks are still running from showing up as an
+          // unhandled rejection.
+          chromeDownloadPromise.catch(() => {});
+
+          await saveButton.click();
+
+          await expect(
+            downloadButton
+          ).toBeVisible({
+            timeout: 5000
+          });
+
+          await downloadButton.click();
+
+          /*
+           * We deliberately use Chrome's native download
+           * event rather than Playwright's "download" event.
+           */
+          const chromeDownload =
+            await chromeDownloadPromise;
+
+          if (!chromeDownload) {
             throw new Error(
-              addResponse?.error ||
-              `Could not add image ${imageNumber} ` +
-              `to the PDF.`
+              `Chrome did not detect a download ` +
+              `for image ${imageNumber}.`
             );
           }
 
-          embeddedCount++;
+          console.log(
+            `Chrome started download ${chromeDownload.id}`,
+            chromeDownload.url
+          );
+
+          /*
+           * Wait until the file has completely downloaded.
+           */
+          await waitForChromeDownloadComplete(
+            chromeDownload.id,
+            120000,
+            signal
+          );
+
+          /*
+           * Re-query Chrome now that the download is done.
+           * This gives us the final URL after redirects.
+           *
+           * This is the only way this code has to learn the image's
+           * fetchable URL - Ancestry doesn't expose it any other way
+           * we could find (e.g. as a plain <img src>). That's why
+           * even "combine" mode, which doesn't want to keep the JPG,
+           * still has to go through a real download to discover it.
+           */
+          const finishedDownloads =
+            await chrome.downloads.search({
+              id: chromeDownload.id
+            });
+
+          const finishedDownload =
+            finishedDownloads[0];
+
+          if (!finishedDownload) {
+            throw new Error(
+              `Could not find completed download ` +
+              `for image ${imageNumber}.`
+            );
+          }
 
           console.log(
-            `Added image ${imageNumber} to PDF.`
+            "Completed download:",
+            finishedDownload
           );
+
+          const imageUrl =
+            finishedDownload.finalUrl ||
+            finishedDownload.url;
+
+          if (!imageUrl) {
+            throw new Error(
+              `No image URL was available for ` +
+              `image ${imageNumber}.`
+            );
+          }
+
+          if (buildsPdf) {
+
+            /*
+             * The image has already been downloaded normally
+             * by Ancestry. Now fetch the same image into our
+             * offscreen document so it can be added to the PDF.
+             */
+            const addResponse =
+              await sendToOffscreen({
+                type: "ADD_IMAGE",
+                pageNumber: imageNumber,
+                filename:
+                  finishedDownload.filename,
+                url: imageUrl
+              });
+
+            if (!addResponse?.ok) {
+              throw new Error(
+                addResponse?.error ||
+                `Could not add image ${imageNumber} ` +
+                `to the PDF.`
+              );
+            }
+
+            embeddedCount++;
+
+            console.log(
+              `Added image ${imageNumber} to PDF.`
+            );
+          }
+
+        /*
+         * "combine" mode only wants the final PDF, not the
+         * individual JPGs Ancestry's Save button just wrote
+         * to disk in order for us to discover the image URL.
+         * Now that the image is embedded in the PDF, delete that
+         * JPG from disk - there's no way to avoid the download
+         * happening in the first place (see the comment above),
+         * only to clean it up afterward.
+         *
+         * The entry deliberately stays in Chrome's download
+         * history (not erased) so it's easy to check afterward
+         * which images were actually downloaded/skipped if
+         * something goes wrong.
+         */
+        if (mode === "combine") {
+
+          try {
+            await chrome.downloads.removeFile(
+              chromeDownload.id
+            );
+          } catch (error) {
+            console.warn(
+              `Could not remove intermediate JPG for ` +
+              `image ${imageNumber}:`,
+              error
+            );
+          }
         }
 
-      /*
-       * "combine" mode only wants the final PDF, not the
-       * individual JPGs Ancestry's Save button just wrote
-       * to disk in order for us to discover the image URL.
-       * Now that the image is embedded in the PDF, delete that
-       * JPG from disk - there's no way to avoid the download
-       * happening in the first place (see the comment above),
-       * only to clean it up afterward.
-       *
-       * The entry deliberately stays in Chrome's download
-       * history (not erased) so it's easy to check afterward
-       * which images were actually downloaded/skipped if
-       * something goes wrong.
-       */
-      if (mode === "combine") {
+        console.log(
+          `Finished image ${imageNumber}.`
+        );
 
-        try {
-          await chrome.downloads.removeFile(
-            chromeDownload.id
-          );
-        } catch (error) {
-          console.warn(
-            `Could not remove intermediate JPG for ` +
-            `image ${imageNumber}:`,
-            error
-          );
+        lastImageNumber = imageNumber;
+
+        /*
+         * Stop here on the final image.
+         */
+        if (imageNumber === endPage) {
+          break;
         }
+
+        /*
+         * Move to the next image and verify the page number
+         * changes before continuing.
+         */
+        const expectedNext =
+          String(imageNumber + 1);
+
+        await nextButton.click();
+
+        await expect(
+          pageNumberInput
+        ).toHaveValue(
+          expectedNext,
+          {
+            timeout: 20000
+          }
+        );
       }
+    } catch (error) {
 
-      console.log(
-        `Finished image ${imageNumber}.`
-      );
+      // STOP pressed mid-page: same as a stop between pages.
+      if (isStopError(error)) {
+        stoppedEarly = true;
+      } else {
 
-      lastImageNumber = imageNumber;
+        if (buildsPdf && embeddedCount > 0) {
 
-      /*
-       * Stop here on the final image.
-       */
-      if (imageNumber === endPage) {
-        break;
-      }
+          await setStatus({
+            state: "running",
+            start: startPage,
+            end: endPage,
+            current: lastImageNumber,
+            message: "Saving partial PDF..."
+          });
 
-      /*
-       * Move to the next image and verify the page number
-       * changes before continuing.
-       */
-      const expectedNext =
-        String(imageNumber + 1);
+          try {
+            const partialName =
+              await savePdf({
+                safeCaseName,
+                startPage,
+                lastPageInPdf: lastImageNumber,
+                suffix: "_partial"
+              });
 
-      await nextButton.click();
-
-      await expect(
-        pageNumberInput
-      ).toHaveValue(
-        expectedNext,
-        {
-          timeout: 20000
+            error.message =
+              error.message.replace(/\.?$/, ".") +
+              ` Images ${startPage}-${lastImageNumber} were ` +
+              `saved as ${partialName}.`;
+          } catch (pdfError) {
+            console.warn(
+              "Could not save the partial PDF:",
+              pdfError
+            );
+          }
         }
-      );
+
+        throw error;
+      }
     }
 
     let pdfName;
@@ -527,42 +629,12 @@ async function runDownloadJob({
         message: "Building PDF..."
       });
 
-      await chrome.action.setBadgeText({
-        text: "PDF"
-      });
-
-      const finalResponse =
-        await sendToOffscreen({
-          type: "FINALIZE"
-        });
-
-      if (!finalResponse?.ok) {
-        throw new Error(
-          finalResponse?.error ||
-          "Could not create the PDF."
-        );
-      }
-
       pdfName =
-        `${safeCaseName}_${startPage}-${lastPageInPdf}.pdf`;
-
-      const pdfDownloadId =
-        await chrome.downloads.download({
-          url: finalResponse.blobUrl,
-          filename: pdfName,
-          saveAs: false,
-          conflictAction: "overwrite"
+        await savePdf({
+          safeCaseName,
+          startPage,
+          lastPageInPdf
         });
-
-      await waitForChromeDownloadComplete(
-        pdfDownloadId,
-        180000
-      );
-
-      await sendToOffscreen({
-        type: "REVOKE_URL",
-        url: finalResponse.blobUrl
-      });
     }
 
     await setStatus({
@@ -621,6 +693,63 @@ async function runDownloadJob({
   }
 }
 
+/*
+ * Builds the PDF from every page embedded so far in the offscreen
+ * document, saves it to disk, and returns its filename. Used both
+ * for the normal finish/STOP and for a partial PDF after an error.
+ */
+async function savePdf({
+  safeCaseName,
+  startPage,
+  lastPageInPdf,
+  suffix = ""
+}) {
+
+  await chrome.action.setBadgeText({
+    text: "PDF"
+  });
+
+  const finalResponse =
+    await sendToOffscreen({
+      type: "FINALIZE"
+    });
+
+  if (!finalResponse?.ok) {
+    throw new Error(
+      finalResponse?.error ||
+      "Could not create the PDF."
+    );
+  }
+
+  const pdfName =
+    `${safeCaseName}_${startPage}-${lastPageInPdf}${suffix}.pdf`;
+
+  try {
+
+    const pdfDownloadId =
+      await chrome.downloads.download({
+        url: finalResponse.blobUrl,
+        filename: pdfName,
+        saveAs: false,
+        conflictAction: "overwrite"
+      });
+
+    await waitForChromeDownloadComplete(
+      pdfDownloadId,
+      180000
+    );
+
+  } finally {
+
+    await sendToOffscreen({
+      type: "REVOKE_URL",
+      url: finalResponse.blobUrl
+    });
+  }
+
+  return pdfName;
+}
+
 async function ensureOffscreenDocument() {
 
   const offscreenUrl =
@@ -662,15 +791,22 @@ async function sendToOffscreen(message) {
   });
 }
 
+/*
+ * Resolves with the next download that came from the viewer's
+ * site, or null on timeout. Any other download the user starts
+ * meanwhile is ignored - it used to be taken as the page image,
+ * and in "combine" mode it was then deleted from disk.
+ */
 function waitForNextChromeDownload(
-  timeoutMs
+  timeoutMs,
+  { siteHost, signal } = {}
 ) {
 
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
 
     let finished = false;
 
-    const listener = item => {
+    const finish = (value, error) => {
 
       if (finished) {
         return;
@@ -683,109 +819,216 @@ function waitForNextChromeDownload(
       chrome.downloads.onCreated
         .removeListener(listener);
 
-      resolve(item);
+      signal?.removeEventListener(
+        "abort",
+        onAbort
+      );
+
+      if (error) {
+        reject(error);
+      } else {
+        resolve(value);
+      }
     };
+
+    const listener = item => {
+
+      if (
+        siteHost &&
+        !isFromSite(item, siteHost)
+      ) {
+        console.log(
+          "Ignoring unrelated download:",
+          item.id,
+          item.url
+        );
+        return;
+      }
+
+      finish(item);
+    };
+
+    const onAbort = () =>
+      finish(null, stopError());
 
     chrome.downloads.onCreated
       .addListener(listener);
 
     const timer =
-      setTimeout(() => {
+      setTimeout(() => finish(null), timeoutMs);
 
-        if (finished) {
-          return;
-        }
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
 
-        finished = true;
-
-        chrome.downloads.onCreated
-          .removeListener(listener);
-
-        resolve(null);
-
-      }, timeoutMs);
+    signal?.addEventListener(
+      "abort",
+      onAbort
+    );
   });
 }
 
-async function waitForChromeDownloadComplete(
+/*
+ * siteHost is the viewer's hostname without a leading "www."
+ * (e.g. "ancestry.com", "ancestry.co.uk"). A download counts as
+ * the site's if its URL or its referrer is on that host or a
+ * subdomain of it.
+ */
+function isFromSite(item, siteHost) {
+
+  return [
+    item.finalUrl,
+    item.url,
+    item.referrer
+  ].some(value => {
+
+    try {
+      const host =
+        new URL(value).hostname;
+
+      return host === siteHost ||
+        host.endsWith(`.${siteHost}`);
+    } catch {
+      return false;
+    }
+  });
+}
+
+/*
+ * Resolves once Chrome reports the download complete.
+ *
+ * The listener is attached BEFORE the current state is checked.
+ * The old version checked first and listened second, and Chrome
+ * usually fires "complete" only 1-5 ms after the check returns
+ * "in_progress" - so now and then the event landed in that gap,
+ * was lost, and the job froze for the full timeout. The longer
+ * the job, the more likely it hit that gap at least once, which
+ * is why it showed up on 100+ image runs.
+ *
+ * A once-a-second poll backs up the event, so even a dropped
+ * event costs about a second instead of the whole timeout.
+ */
+function waitForChromeDownloadComplete(
   downloadId,
-  timeoutMs
+  timeoutMs,
+  signal
 ) {
 
-  const existing =
-    await chrome.downloads.search({
-      id: downloadId
-    });
+  return new Promise((resolve, reject) => {
 
-  if (
-    existing[0]?.state === "complete"
-  ) {
-    return;
-  }
+    let settled = false;
 
-  if (
-    existing[0]?.state === "interrupted"
-  ) {
-    throw new Error(
-      `Chrome download ${downloadId} was interrupted.`
-    );
-  }
+    const settle = (error) => {
 
-  return await new Promise(
-    (resolve, reject) => {
-
-      const listener = delta => {
-
-        if (delta.id !== downloadId) {
-          return;
-        }
-
-        if (
-          delta.state?.current ===
-          "complete"
-        ) {
-          cleanup();
-          resolve();
-        }
-
-        if (
-          delta.state?.current ===
-          "interrupted"
-        ) {
-          cleanup();
-
-          reject(
-            new Error(
-              `Chrome download ${downloadId} was interrupted.`
-            )
-          );
-        }
-      };
-
-      const timer =
-        setTimeout(() => {
-
-          cleanup();
-
-          reject(
-            new Error(
-              `Timed out waiting for download ${downloadId}.`
-            )
-          );
-
-        }, timeoutMs);
-
-      function cleanup() {
-        clearTimeout(timer);
-
-        chrome.downloads.onChanged
-          .removeListener(listener);
+      if (settled) {
+        return;
       }
 
+      settled = true;
+
+      clearTimeout(timer);
+      clearInterval(poller);
+
       chrome.downloads.onChanged
-        .addListener(listener);
+        .removeListener(listener);
+
+      signal?.removeEventListener(
+        "abort",
+        onAbort
+      );
+
+      if (error) {
+        reject(error);
+      } else {
+        resolve();
+      }
+    };
+
+    const handleState = (state, reason) => {
+
+      if (state === "complete") {
+        settle();
+      } else if (state === "interrupted") {
+        // Chrome's reason, e.g. FILE_NO_SPACE when the disk is full.
+        settle(
+          new Error(
+            `Chrome download ${downloadId} was interrupted` +
+            (reason ? ` (${reason}).` : ".")
+          )
+        );
+      }
+    };
+
+    const listener = delta => {
+
+      if (delta.id === downloadId) {
+        handleState(
+          delta.state?.current,
+          delta.error?.current
+        );
+      }
+    };
+
+    const checkNow = () => {
+
+      chrome.downloads.search({ id: downloadId })
+        .then(items =>
+          handleState(items[0]?.state, items[0]?.error)
+        )
+        .catch(() => {
+          // A failed poll is retried on the next tick.
+        });
+    };
+
+    const onAbort = () => settle(stopError());
+
+    // Listen first, then check - see the comment above.
+    chrome.downloads.onChanged
+      .addListener(listener);
+
+    const timer =
+      setTimeout(() => {
+        settle(
+          new Error(
+            `Timed out waiting for download ${downloadId}.`
+          )
+        );
+      }, timeoutMs);
+
+    const poller =
+      setInterval(checkNow, 1000);
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
     }
-  );
+
+    signal?.addEventListener(
+      "abort",
+      onAbort
+    );
+
+    checkNow();
+  });
+}
+
+/*
+ * Thrown by any wait that STOP interrupts, so the main loop can
+ * tell "user pressed STOP" apart from a real failure.
+ */
+function stopError() {
+
+  const error =
+    new Error("Stopped by user.");
+
+  error.name = "StopRequested";
+
+  return error;
+}
+
+function isStopError(error) {
+  return error?.name === "StopRequested";
 }
 
 
