@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Ancestry File Downloader",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Automatically download a range of Ancestry.com file images. Options include separate JPGs for each image or a PDF with all images.",
   "minimum_chrome_version": "118",
 
